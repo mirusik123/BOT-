@@ -1,0 +1,778 @@
+import asyncio
+import logging
+import os
+import json
+import threading
+import hmac
+import hashlib
+from urllib.parse import parse_qs
+from datetime import datetime
+from typing import Optional
+
+import requests
+from flask import Flask, send_from_directory, jsonify, request as flask_request
+from flask_cors import CORS
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.enums import ParseMode
+from aiogram.filters import CommandStart, Command
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from aiogram.utils import markdown
+
+# ==================== КОНФИГУРАЦИЯ ====================
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DOWNLOAD_LINK = "https://www.mediafire.com/file/8kjz1d8ylqtgoaw/NEVERLOSE.exe/file"
+
+FILE_INFO = {
+    "name": "NEVERLOSE.exe",
+    "version": "v2.5.1",
+    "size": "~500 MB",
+    "requirements": "Windows 10/11, 8GB RAM",
+    "last_update": "15.12.2024"
+}
+
+SUPPORT_CONTACT = "@support_username"
+
+USER_MSG_DELETE_DELAY = 30
+BOT_MSG_DELETE_DELAY = 60
+
+USERS_FILE = "users.json"
+LOGS_FILE = "bot_errors.log"
+
+ACHIEVEMENTS = {
+    "first_visit": {"name": "Первый визит", "icon": "🎮", "desc": "Открыл приложение"},
+    "downloaded": {"name": "Качаю!", "icon": "📥", "desc": "Скачал файл"},
+    "explorer": {"name": "Исследователь", "icon": "🔍", "desc": "Открыл инструкцию"},
+    "active_user": {"name": "Активный", "icon": "⭐", "desc": "5+ сообщений боту"},
+    "supporter": {"name": "На связи", "icon": "💬", "desc": "Связался с поддержкой"}
+}
+
+# ==================== ЛОГИРОВАНИЕ ====================
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+file_handler = logging.FileHandler(LOGS_FILE, encoding='utf-8')
+file_handler.setLevel(logging.ERROR)
+file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+logger.addHandler(file_handler)
+
+# ==================== FLASK APP ====================
+app = Flask(__name__, static_folder='webapp')
+CORS(app)
+
+def validate_telegram_data(init_data: str) -> Optional[int]:
+    """Validate Telegram WebApp init data and return user_id if valid"""
+    if not init_data or not BOT_TOKEN:
+        return None
+    
+    try:
+        parsed = parse_qs(init_data)
+        
+        data_check_string_parts = []
+        received_hash = None
+        
+        for key in sorted(parsed.keys()):
+            if key == 'hash':
+                received_hash = parsed[key][0]
+            else:
+                data_check_string_parts.append(f"{key}={parsed[key][0]}")
+        
+        if not received_hash:
+            return None
+        
+        data_check_string = '\n'.join(data_check_string_parts)
+        
+        secret_key = hmac.new(b'WebAppData', BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calculated_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+        
+        if hmac.compare_digest(calculated_hash, received_hash):
+            user_data = parsed.get('user', [''])[0]
+            if user_data:
+                user_json = json.loads(user_data)
+                return user_json.get('id')
+        
+        return None
+    except Exception as e:
+        logger.debug(f"Validation error: {e}")
+        return None
+
+@app.route('/')
+def serve_index():
+    return send_from_directory('webapp', 'index.html')
+
+@app.route('/<path:path>')
+def serve_static(path):
+    return send_from_directory('webapp', path)
+
+@app.route('/api/user')
+def api_user():
+    init_data = flask_request.args.get('init_data', '')
+    validated_user_id = validate_telegram_data(init_data)
+    
+    if not validated_user_id:
+        user_id = flask_request.args.get('user_id', '0')
+        try:
+            user_id = int(user_id)
+        except:
+            return jsonify({"error": "Invalid user"}), 400
+    else:
+        user_id = validated_user_id
+    
+    user_info = get_user_info(user_id)
+    if user_info:
+        return jsonify(user_info)
+    return jsonify({"error": "User not found"}), 404
+
+@app.route('/api/achievement', methods=['POST'])
+def api_achievement():
+    data = flask_request.json
+    init_data = data.get('init_data', '')
+    validated_user_id = validate_telegram_data(init_data)
+    
+    user_id = data.get('user_id')
+    achievement_id = data.get('achievement_id')
+    
+    if validated_user_id and validated_user_id != user_id:
+        return jsonify({"error": "User mismatch"}), 403
+    
+    if not user_id or not achievement_id:
+        return jsonify({"error": "Invalid data"}), 400
+    
+    if achievement_id not in ACHIEVEMENTS:
+        return jsonify({"error": "Invalid achievement"}), 400
+    
+    result = add_achievement(int(user_id), achievement_id)
+    if result and bot_loop:
+        asyncio.run_coroutine_threadsafe(
+            notify_achievement(int(user_id), achievement_id),
+            bot_loop
+        )
+    return jsonify({"success": True, "new": result})
+
+def run_flask():
+    app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False)
+
+# ==================== ИНИЦИАЛИЗАЦИЯ ====================
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+bot_loop = None
+
+# ==================== УПРАВЛЕНИЕ ПОЛЬЗОВАТЕЛЯМИ ====================
+def load_users() -> dict:
+    try:
+        if os.path.exists(USERS_FILE):
+            with open(USERS_FILE, 'r', encoding='utf-8') as f:
+                return json.load(f)
+    except Exception as e:
+        logger.error(f"Ошибка загрузки пользователей: {e}")
+    return {}
+
+def save_users(users: dict):
+    try:
+        with open(USERS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(users, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.error(f"Ошибка сохранения пользователей: {e}")
+
+def add_user(user_id: int, username: str, first_name: str):
+    users = load_users()
+    user_id_str = str(user_id)
+    
+    if user_id_str not in users:
+        users[user_id_str] = {
+            "username": username,
+            "first_name": first_name,
+            "first_start": datetime.now().isoformat(),
+            "message_count": 0,
+            "achievements": []
+        }
+        save_users(users)
+        return True
+    else:
+        users[user_id_str]["message_count"] = users[user_id_str].get("message_count", 0) + 1
+        if "achievements" not in users[user_id_str]:
+            users[user_id_str]["achievements"] = []
+        
+        if users[user_id_str]["message_count"] >= 5:
+            if "active_user" not in users[user_id_str]["achievements"]:
+                users[user_id_str]["achievements"].append("active_user")
+        
+        save_users(users)
+        return False
+
+def get_user_info(user_id: int) -> Optional[dict]:
+    users = load_users()
+    return users.get(str(user_id))
+
+def get_all_user_ids() -> list:
+    users = load_users()
+    return [int(uid) for uid in users.keys()]
+
+def get_stats() -> dict:
+    users = load_users()
+    total_messages = sum(u.get("message_count", 0) for u in users.values())
+    return {
+        "total_users": len(users),
+        "total_messages": total_messages
+    }
+
+def add_achievement(user_id: int, achievement_id: str) -> bool:
+    users = load_users()
+    user_id_str = str(user_id)
+    
+    if user_id_str not in users:
+        return False
+    
+    if "achievements" not in users[user_id_str]:
+        users[user_id_str]["achievements"] = []
+    
+    if achievement_id not in users[user_id_str]["achievements"]:
+        users[user_id_str]["achievements"].append(achievement_id)
+        save_users(users)
+        return True
+    return False
+
+def get_user_achievements(user_id: int) -> list:
+    user = get_user_info(user_id)
+    if user:
+        return user.get("achievements", [])
+    return []
+
+# ==================== ПРОВЕРКА ССЫЛКИ ====================
+def check_download_link() -> dict:
+    result = {"available": False, "size": None, "error": None}
+    
+    try:
+        response = requests.head(DOWNLOAD_LINK, allow_redirects=True, timeout=10)
+        if response.status_code == 200:
+            result["available"] = True
+            content_length = response.headers.get('content-length')
+            if content_length:
+                size_mb = int(content_length) / (1024 * 1024)
+                result["size"] = f"{size_mb:.2f} MB"
+        else:
+            result["error"] = f"Код ответа: {response.status_code}"
+    except requests.exceptions.Timeout:
+        result["error"] = "Таймаут соединения"
+    except requests.exceptions.RequestException as e:
+        result["error"] = str(e)
+    
+    return result
+
+# ==================== АВТОУДАЛЕНИЕ ====================
+async def delete_message_later(message: types.Message, delay: int):
+    try:
+        await asyncio.sleep(delay)
+        await message.delete()
+    except Exception as e:
+        logger.debug(f"Не удалось удалить сообщение: {e}")
+
+async def send_auto_delete(message: types.Message, text: str, reply_markup=None, delete_user_msg=True):
+    if delete_user_msg:
+        asyncio.create_task(delete_message_later(message, USER_MSG_DELETE_DELAY))
+    
+    bot_msg = await message.answer(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=reply_markup
+    )
+    
+    asyncio.create_task(delete_message_later(bot_msg, BOT_MSG_DELETE_DELAY))
+    
+    return bot_msg
+
+# ==================== УВЕДОМЛЕНИЯ ====================
+async def notify_admin(text: str):
+    if ADMIN_ID:
+        try:
+            await bot.send_message(ADMIN_ID, f"⚠️ <b>Уведомление:</b>\n{text}", parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.error(f"Не удалось уведомить админа: {e}")
+
+async def notify_achievement(user_id: int, achievement_id: str):
+    if achievement_id in ACHIEVEMENTS:
+        ach = ACHIEVEMENTS[achievement_id]
+        try:
+            await bot.send_message(
+                user_id,
+                f"🏆 <b>Новое достижение!</b>\n\n{ach['icon']} <b>{ach['name']}</b>\n{ach['desc']}",
+                parse_mode=ParseMode.HTML
+            )
+        except Exception as e:
+            logger.debug(f"Не удалось уведомить о достижении: {e}")
+
+# ==================== ОБРАБОТЧИКИ КОМАНД ====================
+
+@dp.message(CommandStart())
+async def command_start_handler(message: types.Message):
+    try:
+        user = message.from_user
+        
+        args = message.text.split()
+        if len(args) > 1 and args[1] == "support":
+            add_achievement(user.id, "supporter")
+            await send_auto_delete(message, f"""🆘 <b>Поддержка</b>
+
+Здравствуйте, {markdown.quote(user.first_name)}!
+
+Опишите вашу проблему, и мы ответим как можно скорее.
+
+📞 Контакт: {SUPPORT_CONTACT}""")
+            return
+        
+        is_new = add_user(user.id, user.username or "", user.first_name or "Пользователь")
+        user_info = get_user_info(user.id)
+        
+        first_start = ""
+        if user_info and user_info.get("first_start"):
+            try:
+                dt = datetime.fromisoformat(user_info["first_start"])
+                first_start = dt.strftime("%d.%m.%Y в %H:%M")
+            except:
+                first_start = "неизвестно"
+        
+        webapp_url = os.getenv("REPLIT_DEV_DOMAIN", "")
+        if webapp_url:
+            webapp_url = f"https://{webapp_url}"
+        
+        buttons = []
+        if webapp_url:
+            buttons.append([InlineKeyboardButton(text="🚀 Открыть приложение", web_app=WebAppInfo(url=webapp_url))])
+        buttons.append([InlineKeyboardButton(text="📥 Скачать файл", url=DOWNLOAD_LINK)])
+        buttons.append([InlineKeyboardButton(text="📤 Поделиться", 
+                                  url=f"https://t.me/share/url?url=https://t.me/{(await bot.me()).username}&text=Скачай%20NEVERLOSE%20здесь!")])
+        
+        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
+        
+        if is_new:
+            welcome = f"""🎮 <b>Добро пожаловать, {markdown.quote(user.first_name)}!</b>
+
+Рад видеть тебя в NEVERLOSE HUB!
+
+📥 <b>Ссылка для скачивания:</b>
+{markdown.hlink('📁 ' + FILE_INFO['name'], DOWNLOAD_LINK)}
+
+📊 <b>Информация о файле:</b>
+• Версия: {FILE_INFO['version']}
+• Размер: {FILE_INFO['size']}
+• Обновлено: {FILE_INFO['last_update']}
+
+💡 Используй /help для списка команд
+🚀 Или открой приложение по кнопке ниже!"""
+        else:
+            welcome = f"""👋 <b>С возвращением, {markdown.quote(user.first_name)}!</b>
+
+🕐 Ты с нами с: {first_start}
+
+📥 <b>Ссылка для скачивания:</b>
+{markdown.hlink('📁 ' + FILE_INFO['name'], DOWNLOAD_LINK)}
+
+💡 /help - команды | /app - приложение"""
+        
+        await send_auto_delete(message, welcome, reply_markup=keyboard)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /start: {e}")
+        await notify_admin(f"Ошибка в /start: {e}")
+
+@dp.message(Command("app"))
+async def command_app_handler(message: types.Message):
+    try:
+        webapp_url = os.getenv("REPLIT_DEV_DOMAIN", "")
+        if webapp_url:
+            webapp_url = f"https://{webapp_url}"
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🚀 Открыть NEVERLOSE HUB", web_app=WebAppInfo(url=webapp_url))]
+            ])
+            await send_auto_delete(message, """🚀 <b>NEVERLOSE HUB</b>
+
+Нажми кнопку ниже, чтобы открыть приложение!
+
+✨ Красивый интерфейс
+🏆 Система достижений
+📥 Быстрая загрузка""", reply_markup=keyboard)
+        else:
+            await send_auto_delete(message, "❌ Приложение временно недоступно")
+    except Exception as e:
+        logger.error(f"Ошибка в /app: {e}")
+
+@dp.message(Command("web"))
+async def command_web_handler(message: types.Message):
+    await command_app_handler(message)
+
+@dp.message(Command("achievements"))
+async def command_achievements_handler(message: types.Message):
+    try:
+        user = message.from_user
+        user_achievements = get_user_achievements(user.id)
+        
+        text = "🏆 <b>Твои достижения:</b>\n\n"
+        
+        for ach_id, ach_data in ACHIEVEMENTS.items():
+            if ach_id in user_achievements:
+                text += f"✅ {ach_data['icon']} <b>{ach_data['name']}</b> - {ach_data['desc']}\n"
+            else:
+                text += f"🔒 {ach_data['icon']} <i>{ach_data['name']}</i> - {ach_data['desc']}\n"
+        
+        unlocked = len(user_achievements)
+        total = len(ACHIEVEMENTS)
+        text += f"\n📊 Разблокировано: {unlocked}/{total}"
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /achievements: {e}")
+
+@dp.message(Command("help"))
+async def command_help_handler(message: types.Message):
+    try:
+        help_text = """📋 <b>Доступные команды:</b>
+
+<b>📱 Основные:</b>
+/start - Начальное сообщение
+/app - Открыть Mini App
+/link - Получить ссылку
+/info - Информация о файле
+/status - Проверить доступность
+
+<b>📖 Справка:</b>
+/guide - Инструкция по установке
+/support - Связь с поддержкой
+
+<b>🏆 Профиль:</b>
+/achievements - Твои достижения
+/id - Показать твой ID
+
+<b>🛠 Утилиты:</b>
+/ping - Проверить отклик бота
+/feedback - Отправить отзыв
+
+⏱ <i>Сообщения удаляются автоматически</i>"""
+        
+        await send_auto_delete(message, help_text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /help: {e}")
+
+@dp.message(Command("link"))
+async def command_link_handler(message: types.Message):
+    try:
+        add_achievement(message.from_user.id, "downloaded")
+        text = f"""🔗 <b>Ссылка для скачивания:</b>
+
+{markdown.hlink('📥 Скачать ' + FILE_INFO['name'], DOWNLOAD_LINK)}
+
+📦 Размер: {FILE_INFO['size']}"""
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /link: {e}")
+
+@dp.message(Command("info"))
+async def command_info_handler(message: types.Message):
+    try:
+        text = f"""📊 <b>Информация о файле:</b>
+
+📁 <b>Название:</b> {FILE_INFO['name']}
+🔢 <b>Версия:</b> {FILE_INFO['version']}
+💾 <b>Размер:</b> {FILE_INFO['size']}
+📅 <b>Обновлено:</b> {FILE_INFO['last_update']}
+
+💻 <b>Требования:</b>
+{FILE_INFO['requirements']}"""
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /info: {e}")
+
+@dp.message(Command("status"))
+async def command_status_handler(message: types.Message):
+    try:
+        checking_msg = await message.answer("🔄 Проверяю доступность файла...")
+        
+        link_info = check_download_link()
+        
+        await checking_msg.delete()
+        
+        if link_info["available"]:
+            size_info = f"\n💾 Размер: {link_info['size']}" if link_info['size'] else ""
+            text = f"""✅ <b>Файл доступен!</b>
+
+📥 Ссылка работает{size_info}
+
+{markdown.hlink('🔗 Скачать сейчас', DOWNLOAD_LINK)}"""
+        else:
+            text = f"""❌ <b>Проблема с доступом к файлу</b>
+
+⚠️ {link_info.get('error', 'Неизвестная ошибка')}
+
+Попробуйте позже или свяжитесь с {SUPPORT_CONTACT}"""
+            await notify_admin(f"Проблема со ссылкой: {link_info.get('error')}")
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /status: {e}")
+
+@dp.message(Command("guide"))
+async def command_guide_handler(message: types.Message):
+    try:
+        add_achievement(message.from_user.id, "explorer")
+        text = """📖 <b>Инструкция по установке:</b>
+
+1️⃣ Скачайте файл по ссылке /link
+
+2️⃣ Отключите антивирус (может блокировать)
+
+3️⃣ Запустите от имени администратора
+
+4️⃣ Следуйте инструкциям установщика
+
+5️⃣ После установки перезагрузите ПК
+
+⚠️ <b>Важно:</b>
+• Требуется Windows 10/11
+• Минимум 8 GB RAM
+• Стабильное интернет-соединение
+
+❓ Проблемы? Пишите в /support"""
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /guide: {e}")
+
+@dp.message(Command("support"))
+async def command_support_handler(message: types.Message):
+    try:
+        add_achievement(message.from_user.id, "supporter")
+        text = f"""🆘 <b>Поддержка</b>
+
+📞 <b>Контакт:</b> {SUPPORT_CONTACT}
+
+💬 Опишите вашу проблему максимально подробно:
+• Какая ошибка?
+• Когда возникает?
+• Какая у вас система?
+
+⏰ Обычно отвечаем в течение 24 часов"""
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /support: {e}")
+
+@dp.message(Command("ping"))
+async def command_ping_handler(message: types.Message):
+    try:
+        start_time = datetime.now()
+        msg = await message.answer("🏓 Pong!")
+        end_time = datetime.now()
+        
+        latency = (end_time - start_time).total_seconds() * 1000
+        
+        await msg.edit_text(f"🏓 <b>Pong!</b>\n⚡ Задержка: {latency:.0f} мс", parse_mode=ParseMode.HTML)
+        
+        asyncio.create_task(delete_message_later(message, USER_MSG_DELETE_DELAY))
+        asyncio.create_task(delete_message_later(msg, BOT_MSG_DELETE_DELAY))
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /ping: {e}")
+
+@dp.message(Command("id"))
+async def command_id_handler(message: types.Message):
+    try:
+        user = message.from_user
+        text = f"""🆔 <b>Информация о вас:</b>
+
+👤 ID: <code>{user.id}</code>
+📛 Имя: {markdown.quote(user.first_name or 'Не указано')}
+🔖 Username: @{user.username or 'не указан'}
+💬 Chat ID: <code>{message.chat.id}</code>"""
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /id: {e}")
+
+@dp.message(Command("feedback"))
+async def command_feedback_handler(message: types.Message):
+    try:
+        feedback_text = message.text.replace("/feedback", "").strip()
+        
+        if not feedback_text:
+            text = """📝 <b>Отправка отзыва</b>
+
+Напишите ваш отзыв после команды:
+<code>/feedback Ваш отзыв здесь</code>
+
+Мы ценим каждое мнение! 💙"""
+        else:
+            user = message.from_user
+            if ADMIN_ID:
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"""📩 <b>Новый отзыв!</b>
+
+👤 От: {markdown.quote(user.first_name)} (@{user.username or 'нет'})
+🆔 ID: <code>{user.id}</code>
+
+💬 Сообщение:
+{markdown.quote(feedback_text)}""",
+                    parse_mode=ParseMode.HTML
+                )
+            
+            text = """✅ <b>Спасибо за отзыв!</b>
+
+Ваше сообщение отправлено администратору.
+Мы ценим вашу обратную связь! 💙"""
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /feedback: {e}")
+
+# ==================== АДМИН КОМАНДЫ ====================
+
+@dp.message(Command("stats"))
+async def command_stats_handler(message: types.Message):
+    try:
+        if message.from_user.id != ADMIN_ID:
+            await send_auto_delete(message, "⛔ У вас нет доступа к этой команде")
+            return
+        
+        stats = get_stats()
+        text = f"""📊 <b>Статистика бота:</b>
+
+👥 Всего пользователей: {stats['total_users']}
+💬 Всего сообщений: {stats['total_messages']}
+🕐 Время работы: С момента последнего запуска"""
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /stats: {e}")
+
+@dp.message(Command("broadcast"))
+async def command_broadcast_handler(message: types.Message):
+    try:
+        if message.from_user.id != ADMIN_ID:
+            await send_auto_delete(message, "⛔ У вас нет доступа к этой команде")
+            return
+        
+        broadcast_text = message.text.replace("/broadcast", "").strip()
+        
+        if not broadcast_text:
+            await send_auto_delete(message, "📢 Использование: <code>/broadcast Ваше сообщение</code>")
+            return
+        
+        user_ids = get_all_user_ids()
+        sent = 0
+        failed = 0
+        
+        status_msg = await message.answer(f"📤 Рассылка началась... 0/{len(user_ids)}")
+        
+        for user_id in user_ids:
+            try:
+                await bot.send_message(user_id, f"📢 <b>Объявление:</b>\n\n{broadcast_text}", parse_mode=ParseMode.HTML)
+                sent += 1
+            except:
+                failed += 1
+            
+            if (sent + failed) % 10 == 0:
+                await status_msg.edit_text(f"📤 Рассылка... {sent + failed}/{len(user_ids)}")
+        
+        await status_msg.edit_text(f"""✅ <b>Рассылка завершена!</b>
+
+📤 Отправлено: {sent}
+❌ Не доставлено: {failed}
+📊 Всего: {len(user_ids)}""")
+        
+        asyncio.create_task(delete_message_later(message, USER_MSG_DELETE_DELAY))
+        asyncio.create_task(delete_message_later(status_msg, BOT_MSG_DELETE_DELAY))
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /broadcast: {e}")
+
+@dp.message(Command("logs"))
+async def command_logs_handler(message: types.Message):
+    try:
+        if message.from_user.id != ADMIN_ID:
+            await send_auto_delete(message, "⛔ У вас нет доступа к этой команде")
+            return
+        
+        if os.path.exists(LOGS_FILE):
+            with open(LOGS_FILE, 'r', encoding='utf-8') as f:
+                logs = f.readlines()
+            
+            recent_logs = logs[-20:] if len(logs) > 20 else logs
+            
+            if recent_logs:
+                logs_text = "".join(recent_logs)
+                text = f"""📋 <b>Последние логи:</b>
+
+<pre>{markdown.quote(logs_text[:3500])}</pre>"""
+            else:
+                text = "📋 Логи пусты"
+        else:
+            text = "📋 Файл логов не найден (ошибок не было)"
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в /logs: {e}")
+
+# ==================== ОБРАБОТЧИК ВСЕХ СООБЩЕНИЙ ====================
+
+@dp.message()
+async def echo_handler(message: types.Message):
+    try:
+        user = message.from_user
+        add_user(user.id, user.username or "", user.first_name or "Пользователь")
+        
+        text = f"""🔗 <b>Ссылка для скачивания:</b>
+
+{markdown.hlink('📥 ' + FILE_INFO['name'], DOWNLOAD_LINK)}
+
+💡 Используй /help для команд или /app для приложения"""
+        
+        await send_auto_delete(message, text)
+        
+    except Exception as e:
+        logger.error(f"Ошибка в echo_handler: {e}")
+        await notify_admin(f"Критическая ошибка: {e}")
+
+# ==================== ЗАПУСК ====================
+
+async def main():
+    global bot_loop
+    bot_loop = asyncio.get_event_loop()
+    
+    logger.info("Бот запускается...")
+    
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN не установлен!")
+        return
+    
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+    logger.info("Flask сервер запущен на порту 5000")
+    
+    if ADMIN_ID:
+        try:
+            await bot.send_message(ADMIN_ID, "🟢 Бот и веб-приложение запущены!")
+        except:
+            pass
+    
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Бот остановлен!")
